@@ -69,7 +69,7 @@ def deduplicate(df):
 
         for match in matches:
             if match[0] >= 0.6:
-                drop.update(match[1])
+                drop.add(match[1])
 
     df = df.filter(list(keep), axis=0)
     df.drop(columns=["lower"], inplace=True)
@@ -167,9 +167,12 @@ def build_dataset():
     df["index"] = df.index
 
     df.to_parquet("data/clean/pre_clean.parquet", index=False)
+    print(df.shape)
 
     df = process_texts(df)
+    print(df.shape)
     df = deduplicate(df)
+    print(df.shape)
 
     df["HC"] = hc_rename(df["HC"])
 

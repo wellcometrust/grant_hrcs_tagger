@@ -18,7 +18,7 @@ download_data:
 build_dataset:
 	uv run src/data_processing/data_processing.py
 
-.PHONY: xd
+.PHONY: train_test_split
 train_test_split:
 	uv run src/data_processing/train_test_split.py \
 		"config/train_config.yaml" \
