@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import yaml
 from sklearn.preprocessing import MultiLabelBinarizer
-from skmultilearn.model_selection import iterative_train_test_split
+from iterstrat.ml_stratifiers import MultilabelStratifiedShuffleSplit
 
 
 def load_yaml_config(yaml_path: str):
@@ -18,7 +18,19 @@ def load_yaml_config(yaml_path: str):
         return yaml.safe_load(f)
 
 
-def split_data_frame(df: pd.DataFrame, category: str, test_size=0.2):
+def splitter(X, y, test_size):
+    msss = MultilabelStratifiedShuffleSplit(
+        n_splits=1,
+        test_size=test_size,
+        random_state=5
+    )
+
+    train_idx, test_idx = next(msss.split(X, y))
+
+    return train_idx, test_idx
+
+
+def split_data_frame(df: pd.DataFrame, category: str, test_size=0.25):
     """Split data into training and test sets and return aligned metadata.
 
     Args:
@@ -30,11 +42,10 @@ def split_data_frame(df: pd.DataFrame, category: str, test_size=0.2):
 
     Notes:
         - train_df/test_df keep original schema: label columns + final 'text' column.
-        - metadata is saved separately to avoid breaking training code that
           assumes 'text' is the last column and all prior columns are labels.
     """
     df = df.copy()
-    df.dropna(subset=category, inplace=True)
+    df = df.dropna(subset=category)
 
     # Randomly shuffle dataframe and reset index; add a stable row id
     df = df.sample(frac=1, random_state=10).reset_index(drop=True)
@@ -45,49 +56,38 @@ def split_data_frame(df: pd.DataFrame, category: str, test_size=0.2):
     # Build X with two columns: text and row_id to keep perfect alignment
     X = np.column_stack((df["AllText"].to_numpy(), df["_row_id"].to_numpy()))
 
-    np.random.seed(5)
-    X_train, y_train, X_test, y_test = iterative_train_test_split(
-        X, y, test_size=test_size
-    )
+    train_idx, test_idx = splitter(X, y, test_size)
 
-    # Extract text and indices from the split X
-    text_train = X_train[:, 0]
-    text_test = X_test[:, 0]
-    idx_train = X_train[:, 1].astype(np.int64)
-    idx_test = X_test[:, 1].astype(np.int64)
+    transformed_df = pd.DataFrame(y, columns=mlb.classes_)
+    transformed_df['text'] = pd.Series(X[:, 0], name='text')
 
-    # Compose label+text DataFrames (text must remain the last column)
-    train = pd.DataFrame(y_train, columns=mlb.classes_)
-    test = pd.DataFrame(y_test, columns=mlb.classes_)
-    train["text"] = text_train
-    test["text"] = text_test
+    train_df = transformed_df.iloc[train_idx]
+    test_val_df = transformed_df.iloc[test_idx]
 
-    # Prepare sidecar metadata DataFrames aligned row-by-row to train/test
-    metadata_cols = ["FundingOrganisation"]
+    test_y = np.take(y, test_idx, axis=0)
+    test_X = np.take(X, test_idx, axis=0)
 
-    df_meta_indexed = df.set_index("_row_id")
-    train_meta = df_meta_indexed.loc[idx_train, metadata_cols].reset_index(drop=True)
-    test_meta = df_meta_indexed.loc[idx_test, metadata_cols].reset_index(drop=True)
+    test_idx, val_idx = splitter(test_X, test_y, 0.4)
 
-    return train, test, train_meta, test_meta
+    test_df = test_val_df.iloc[test_idx]
+    val_df = test_val_df.iloc[val_idx]
+
+    return train_df, test_df, val_df
 
 
-def save_train_test_data(train, test, output_dir, train_meta, test_meta):
+def save_train_test_data(train, test, val, output_dir):
     """Save training and test data to disk.
 
     Args:
         train (pd.DataFrame): Training data.
         test (pd.DataFrame): Test data.
         output_dir (str): Output directory.
-        train_meta (pd.DataFrame): Training metadata.
-        test_meta (pd.DataFrame): Test metadata.
     """
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
     train.to_parquet(output_dir + "/train.parquet")
     test.to_parquet(output_dir + "/test.parquet")
-    train_meta.to_parquet(output_dir + "/train_meta.parquet")
-    test_meta.to_parquet(output_dir + "/test_meta.parquet")
+    val.to_parquet(output_dir + "/val.parquet")
 
 
 @click.command()
@@ -110,12 +110,12 @@ def processing_pipeline(config, clean_data, output_dir):
         if not config["preprocess_settings"]["cased"]:
             data["AllText"] = data["AllText"].str.lower()
 
-        train, test, train_meta, test_meta = split_data_frame(
+        train, test, val = split_data_frame(
             data, category, config["preprocess_settings"]["test_train_split"]
         )
 
         output_sub_dir = f"{output_dir}/{category.lower()}"
-        save_train_test_data(train, test, output_sub_dir, train_meta, test_meta)
+        save_train_test_data(train, test, val, output_sub_dir)
 
 
 if __name__ == "__main__":

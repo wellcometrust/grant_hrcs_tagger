@@ -1,222 +1,190 @@
-import argparse
 import os
 
 import click
-import numpy as np
 import pandas as pd
 import torch
+from torch.utils.data import DataLoader
 import torch.nn as nn
-from transformers import (
-    AutoTokenizer,
-    DataCollatorWithPadding,
-    Trainer,
-    TrainingArguments,
-)
+from sklearn.metrics import f1_score
+from transformers import AutoTokenizer
+from tqdm import tqdm
+import wandb
 
-from utils import load_yaml_config
-from metrics import prepare_compute_metrics, load_label_names
-
-
-class WeightedTrainer(Trainer):
-    def __init__(self, *args, class_weights: torch.FloatTensor | None = None, **kwargs):
-        super().__init__(*args, **kwargs)
-        if class_weights is not None:
-            class_weights = class_weights.to(self.args.device)
-
-        self.loss_fct = nn.BCEWithLogitsLoss(pos_weight=class_weights)
-
-    def compute_loss(self, model, inputs, return_outputs=False):
-        """How the loss is computed by Trainer. By default, all models return
-        the loss in the first element. Subclass and override for custom behavior.
-        """
-        labels = inputs.pop("labels")
-        outputs = model(**inputs)
-        try:
-            loss = self.loss_fct(
-                outputs.logits.view(-1, model.num_labels),
-                labels.view(-1, model.num_labels),
-            )
-        except AttributeError:  # DataParallel
-            loss = self.loss_fct(
-                outputs.logits.view(-1, model.module.num_labels),
-                labels.view(-1, model.num_labels),
-            )
-
-        return (loss, outputs) if return_outputs else loss
+import utils
+from model import get_model
+from dataset import HRCSDataset
+import tracking
 
 
-class HRCSDataset(torch.utils.data.Dataset):
-    """A custom Dataset class for handling encodings and labels for training and
-    evaluation.
-    """
+def validation(model, eval_data, device, loss_fn):
+    model.eval()
+    test_loss = 0.0
+    all_labels = []
+    all_predictions = []
 
-    def __init__(self, encodings, labels):
-        self.encodings = encodings
-        self.labels = labels
+    with torch.inference_mode():
+        for inputs, labels in tqdm(eval_data, desc="Eval:"):
+            inputs = {key: value.to(device) for key, value in inputs.items()}
+            labels = torch.stack(labels, dim=1).to(device=device, dtype=torch.float32)
+            logits = model(**inputs).logits
+            test_loss += loss_fn(logits, labels).item() * labels.size(0)
+            all_labels.append(labels.cpu())
+            all_predictions.append((logits >= 0).cpu())
 
-    def __getitem__(self, idx):
-        item = {key: torch.tensor(val[idx]) for key, val in self.encodings.items()}
+    labels = torch.cat(all_labels).numpy()
+    predictions = torch.cat(all_predictions).numpy()
+    val_metrics = {
+        "validation_loss": test_loss / len(eval_data.dataset),
+        "validation_f1_micro": f1_score(
+            labels,
+            predictions,
+            average="micro",
+            zero_division=0
+        ),
+        "validation_f1_macro": f1_score(
+            labels,
+            predictions,
+            average="macro",
+            zero_division=0
+        ),
+    }
+    tracking.log_to_wandb(val_metrics, 'wandb')
 
-        item["labels"] = self.labels[idx].astype(np.float32).tolist()
-        return item
 
-    def __len__(self):
-        return len(self.labels)
-
-
-def train(train_data, test_data, model_path, config, class_counts, class_weighting, label_names_dir, meta_path):
+def train(train_dataset, test_dataset, validation_dataset, model_path, config):
     """Finetune a model from the config for the UKHRA data.
 
     Args:
-        train_data (pd.DataFrame): Training dataframe
-        test_data (pd.DataFrame): Test dataframe
+        train_dataset (HRCSDataset): Training dataset.
+        test_dataset (HRCSDataset): Held-out test dataset.
         model_path (str): Path to save model.
         config (dict): Configuration dictionary.
-        class_counts (list): List of class counts for training data.
-        class_weighting (bool): Whether to use class weighting.
-        label_names_dir (str): Directory containing label names files.
-        meta_path (str): Directory containing train/test metadata files.
 
     Returns:
-        dict: Evaluation metrics.
+        dict: Test loss and F1 scores.
     """
-    # tokenize data and create datasets
-    tokenizer = AutoTokenizer.from_pretrained(config["training_settings"]["model"])
+    device = utils.init_device()
+    tracking.log_to_wandb({"device": device}, config["training_settings"]["report_to"])
 
-    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
-
-    train_encoding = tokenizer(
-        train_data["text"].tolist(), truncation=True, padding=True
+    tracking.log_to_wandb(
+        {"num_labels": len(train_dataset.label)},
+        config["training_settings"]["report_to"]
     )
 
-    test_encoding = tokenizer(test_data["text"].tolist(), truncation=True, padding=True)
+    training_settings = config["training_settings"]
+    model = get_model(training_settings["model"], len(train_dataset.label))
+    model.to(device)
 
-    train_y = [r for r in train_data[train_data.columns[:-1]].to_numpy()]
-    test_y = [r for r in test_data[test_data.columns[:-1]].to_numpy()]
-
-    train_dataset = HRCSDataset(train_encoding, train_y)
-    test_dataset = HRCSDataset(test_encoding, test_y)
-
-    device = init_device()
-    log_to_wandb({"device": device}, config["training_settings"]["report_to"])
-
-    num_labels = len(test_dataset[0]["labels"])
-    log_to_wandb({"num_labels": num_labels}, config["training_settings"]["report_to"])
-
-    # fetch label names
-    label_names = load_label_names(label_names_dir, "long")
-
-    # initialize model
-    model = get_model(
-        config["training_settings"]["model"],
-        num_labels,
-        label_names
-    )
-    if "modernbert" in config["training_settings"]["model"].lower():
-        model.config.reference_compile=False
-
-    # initialize training arguments
-    report_to_value = config["training_settings"]["report_to"]
-    if report_to_value is None:
-        report_to_value = "none"  # Transformers expects "none" instead of None
-
-    training_args = TrainingArguments(
-        learning_rate=config["training_settings"]["learning_rate"],
-        num_train_epochs=config["training_settings"]["num_train_epochs"],
-        per_device_train_batch_size=config["training_settings"][
-            "per_device_train_batch_size"
-        ],
-        per_device_eval_batch_size=config["training_settings"][
-            "per_device_eval_batch_size"
-        ],
-        weight_decay=config["training_settings"]["weight_decay"],
-        report_to=report_to_value,
-        save_strategy=config["training_settings"]["save_strategy"],
-        save_total_limit=config["training_settings"]["save_total_limit"],
-        output_dir=model_path,
-        logging_strategy=config["training_settings"]["logging_strategy"],
+    train_loader = DataLoader(
+        train_dataset,
+        shuffle=True,
+        batch_size=training_settings["per_device_train_batch_size"],
     )
 
-    # Provide meta_path (directory holding train_meta/test_meta) to metrics
-    compute_metrics = prepare_compute_metrics(config, meta_path)
-    # initialize trainer depending on class weighting option
-    if class_weighting:
-        total_count = sum(class_counts)
-        HRCS_values = [1 / (value / total_count) for value in class_counts]
-        class_weights = torch.tensor(HRCS_values, dtype=torch.float32).to(device)
+    validation_loader = DataLoader(
+        validation_dataset,
+        shuffle=False,
+        batch_size=training_settings["per_device_train_batch_size"],
+    )
 
-        trainer = WeightedTrainer(
-            model=model,
-            args=training_args,
-            train_dataset=train_dataset,
-            eval_dataset=test_dataset,
-            data_collator=data_collator,
-            compute_metrics=compute_metrics,
-            class_weights=class_weights,
-        )
-    else:
-        trainer = Trainer(
-            model=model,
-            args=training_args,
-            train_dataset=train_dataset,
-            eval_dataset=test_dataset,
-            data_collator=data_collator,
-            compute_metrics=compute_metrics,
+    loss_fn = nn.BCEWithLogitsLoss()
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=training_settings["learning_rate"],
+        weight_decay=training_settings["weight_decay"],
+    )
+
+    for epoch in range(training_settings["num_train_epochs"]):
+        model.train()
+        total_loss = 0.0
+
+        for inputs, labels in tqdm(train_loader, desc=f'Epoch: {epoch}'):
+            inputs = {key: value.to(device) for key, value in inputs.items()}
+            labels = torch.stack(labels, dim=1).to(device=device, dtype=torch.float32)
+
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                logits = model(**inputs).logits
+                loss = loss_fn(logits, labels)
+                loss.backward()
+                optimizer.step()
+
+            total_loss += loss.item() * labels.size(0)
+
+        epoch_loss = total_loss / len(train_dataset)
+        tracking.log_to_wandb(
+            {"epoch": epoch + 1, "train_loss": epoch_loss},
+            training_settings["report_to"],
         )
 
-    # train and evaluate
-    trainer.train()
-    metrics = trainer.evaluate()
+        validation(model, validation_loader, device, loss_fn)
 
-    # save model and tokenizer
-    tokenizer.save_pretrained(model_path + "/tokenizer")
-    trainer.save_model(output_dir=model_path)
+    test_loader = DataLoader(
+        test_dataset,
+        shuffle=False,
+        batch_size=training_settings["per_device_eval_batch_size"],
+    )
+    model.eval()
+    test_loss = 0.0
+    all_labels = []
+    all_predictions = []
 
-    return metrics
+    with torch.inference_mode():
+        for inputs, labels in tqdm(test_loader, desc="Eval:"):
+            inputs = {key: value.to(device) for key, value in inputs.items()}
+            labels = torch.stack(labels, dim=1).to(device=device, dtype=torch.float32)
+            logits = model(**inputs).logits
+            test_loss += loss_fn(logits, labels).item() * labels.size(0)
+            all_labels.append(labels.cpu())
+            all_predictions.append((logits >= 0).cpu())
+
+    labels = torch.cat(all_labels).numpy()
+    predictions = torch.cat(all_predictions).numpy()
+    test_metrics = {
+        "test_loss": test_loss / len(test_dataset),
+        "f1_micro": f1_score(labels, predictions, average="micro", zero_division=0),
+        "f1_macro": f1_score(labels, predictions, average="macro", zero_division=0),
+    }
+    tracking.log_to_wandb(test_metrics, training_settings["report_to"])
+
+    model.save_pretrained(model_path)
 
 
 @click.command()
 @click.argument('config-path')
 @click.argument('train-path')
 @click.argument('test-path')
-@click.argument('label-names-dir')
+@click.argument('validation-path')
 @click.argument('model-dir')
-def run_training(config_path, train_path, test_path, label_names_dir, model_dir):
-    config = load_yaml_config(config_path)
+def run_training(config_path, train_path, test_path, validation_path, model_dir):
+    config = utils.load_yaml_config(config_path)
     timestamp = pd.Timestamp.now().strftime("%Y%m%d%H%M%S")
 
     model_name = config["training_settings"]["model"]
     model_path = f"{model_dir}/{model_name}_{timestamp}"
     os.makedirs(model_path)
 
-    train_data = pd.read_parquet(train_path)
-    test_data = pd.read_parquet(test_path)
+    tokenizer = AutoTokenizer.from_pretrained(config["training_settings"]["model"])
 
-    class_labels_dict = load_label_names(label_names_dir, "long")
-    class_labels = [label for label in class_labels_dict.values()]
-    print(f"class labels: {class_labels}")
-    train_counts = np.sum(train_data[train_data.columns[:-1]].to_numpy(), axis=0)
-    test_counts = np.sum(test_data[test_data.columns[:-1]].to_numpy(), axis=0)
+    train_dataset = HRCSDataset(train_path, tokenizer)
+    test_dataset = HRCSDataset(test_path, tokenizer)
+    validation_dataset = HRCSDataset(validation_path, tokenizer)
 
-    init_wandb(
-        config["wandb_settings"]["project_name"],
-        config["training_settings"],
-        config["training_settings"]["report_to"]
+    wandb.init(
+        project=config["wandb_settings"]["project_name"],
+        config=config["training_settings"]
     )
 
-    log_to_wandb({"model_path": model_path}, config["training_settings"]["report_to"])
+    wandb.log({"model_path": model_path})
 
-    class_weighting = config["training_settings"]["class_weighting"]
-    meta_path = os.path.dirname(test_path)
-    metrics = train(
-        train_data,
-        test_data,
+    train(
+        train_dataset,
+        test_dataset,
+        validation_dataset,
         model_path=model_path,
-        config=config,
-        class_counts=train_counts,
-        class_weighting=class_weighting,
-        label_names_dir=label_names_dir,
-        meta_path=meta_path,
+        config=config
     )
 
 

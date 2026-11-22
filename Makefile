@@ -18,7 +18,7 @@ download_data:
 build_dataset:
 	uv run src/data_processing/data_processing.py
 
-.PHONY: train_test_split
+.PHONY: xd
 train_test_split:
 	uv run src/data_processing/train_test_split.py \
 		"config/train_config.yaml" \
@@ -33,12 +33,12 @@ train:
     fi
 	@echo "Training data directory: ${data_path}"
 
-	uv run src/train.py \
-		--config-path "config/train_config.yaml" \
-		--train-path "${data_path}/train.parquet" \
-		--test-path "${data_path}/test.parquet" \
-		--label-names-dir "data/label_names/" \
-		--model-dir "data/model/"
+	uv run src/training/train.py \
+		"config/train_config.yaml" \
+		"${data_path}/train.parquet" \
+		"${data_path}/test.parquet" \
+		"${data_path}/val.parquet" \
+		"data/model/"
 
 .PHONY: train_ra
 train_ra:
@@ -47,3 +47,7 @@ train_ra:
 .PHONY: train_ra_top
 train_ra_top:
 	$(MAKE) train data_path="data/preprocessed/ra_top"
+
+.PHONY: train_hc
+train_hc:
+	$(MAKE) train data_path="data/preprocessed/hc"

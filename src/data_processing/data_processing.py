@@ -42,25 +42,36 @@ def deduplicate(df):
         pd.DataFrame: Dataframe with duplicates removed.
 
     """
-    # Remove exact duplicate text (case insensitive).
     df["lower"] = df["AllText"].str.lower()
     df.drop_duplicates(subset="lower", inplace=True, keep="last")
 
     # Remove near duplicate texts using locality sensitive hashing.
-    minhash = akin.UniMinHash(seed=7)
+    minhash = akin.OPMinHash(n_gram=9, permutations=100, hash_bits=64, seed=3)
     signatures = minhash.transform(df["lower"])
-    lsh = akin.LSH(minhash.permutations, seed=1)
+
+    lsh = akin.LSH(
+        minhash.permutations,
+        jaccard_similarity=0.6,
+        probability=0.95,
+        seed=1
+    )
+
     lsh.update(signatures, df.index)
-    adj = lsh.adjacency_list(min_jaccard=0.6)
 
-    deduplicated_ids = set()
-    duplicate_ids = set()
-    for node, neighbours in adj.items():
-        if node not in duplicate_ids:
-            deduplicated_ids.add(node)
-            duplicate_ids.update(neighbours)
+    keep = set()
+    drop = set()
+    for i in df.index:
+        if i in drop:
+            continue
 
-    df = df.filter(list(deduplicated_ids), axis=0)
+        keep.add(i)
+        matches = lsh.query(i, include_similarity=True)
+
+        for match in matches:
+            if match[0] >= 0.6:
+                drop.update(match[1])
+
+    df = df.filter(list(keep), axis=0)
     df.drop(columns=["lower"], inplace=True)
 
     return df
