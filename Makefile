@@ -36,7 +36,6 @@ train:
 	uv run src/training/train.py \
 		"config/train_config.yaml" \
 		"${data_path}/train.parquet" \
-		"${data_path}/test.parquet" \
 		"${data_path}/val.parquet" \
 		"data/model/"
 
@@ -51,3 +50,11 @@ train_ra_top:
 .PHONY: train_hc
 train_hc:
 	$(MAKE) train data_path="data/preprocessed/hc"
+
+.PHONY: evaluate_model
+evaluate_model:
+	uv run src/training/evaluation.py \
+	"data/model/answerdotai/ModernBERT-base_20261123005337" \
+	"data/preprocessed/hc/test.parquet" \
+	"/home/ubuntu/dev/grant_hrcs_tagger/config/train_config.yaml" \
+	"8hn5k5kd"

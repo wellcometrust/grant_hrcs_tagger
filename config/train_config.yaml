@@ -1,14 +1,14 @@
 preprocess_settings:
   cased: False
-  test_train_split: 0.2
+  test_train_split: 0.25
 
 training_settings:
   model: 'answerdotai/ModernBERT-base' # choose from 'answerdotai/ModernBERT-base', 'distilbert-base-uncased' or any other model that works with AutoModelForSequenceClassification
-  learning_rate: 0.0001
-  num_train_epochs: 15       
-  per_device_train_batch_size: 30
-  per_device_eval_batch_size: 30
-  weight_decay: 0.01                  
+  learning_rate: 3e-5
+  num_train_epochs: 20
+  per_device_train_batch_size: 6
+  per_device_eval_batch_size: 6
+  weight_decay: 0.01
   report_to: "wandb" # set to "wandb" to enable logging to Weights & Biases, set to "none" to disable
   logging_strategy: "epoch"
   save_strategy: "epoch"
