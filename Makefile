@@ -51,10 +51,16 @@ train_ra_top:
 train_hc:
 	$(MAKE) train data_path="data/preprocessed/hc"
 
+.PHONY: tune_thresholds
+tune_thresholds:
+	uv run src/training/threshold_optimisation.py \
+		"data/model/allenai/scibert_scivocab_cased_20261125194024" \
+		"data/preprocessed/hc/val.parquet"
+
 .PHONY: evaluate_model
 evaluate_model:
 	uv run src/training/evaluation.py \
-	"data/model/answerdotai/ModernBERT-base_20261123005337" \
+	"data/model/allenai/scibert_scivocab_cased_20261125194024" \
 	"data/preprocessed/hc/test.parquet" \
 	"/home/ubuntu/dev/grant_hrcs_tagger/config/train_config.yaml" \
-	"8hn5k5kd"
+	"y7abx5ms"

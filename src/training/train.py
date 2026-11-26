@@ -1,7 +1,7 @@
-import copy
 import os
 
 import click
+import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader
@@ -11,14 +11,15 @@ from transformers import AutoTokenizer
 from tqdm import tqdm
 import wandb
 
-import utils
-from model import get_model
 from dataset import HRCSDataset
+from loss_functions import AsymmetricLoss
+from model import get_model
 import tracking
+import utils
 
 
 class EarlyStopping:
-    def __init__(self, patience=5, delta=0):
+    def __init__(self, patience=3, delta=1e-4):
         self.patience = patience
         self.delta = delta
         self.best_score = None
@@ -31,7 +32,11 @@ class EarlyStopping:
 
         if self.best_score is None:
             self.best_score = score
-            self.best_model_state = copy.deepcopy(model.state_dict())
+
+            self.best_model_state = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
+
         elif not torch.isfinite(torch.as_tensor(val_loss)):
             self.counter += 1
             if self.counter >= self.patience:
@@ -42,7 +47,11 @@ class EarlyStopping:
                 self.early_stop = True
         else:
             self.best_score = score
-            self.best_model_state = copy.deepcopy(model.state_dict())
+
+            self.best_model_state = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
+
             self.counter = 0
 
     def load_best_model(self, model):
@@ -58,8 +67,9 @@ def validation(model, eval_data, device, loss_fn):
     with torch.inference_mode():
         for inputs, labels in tqdm(eval_data, desc="Eval:"):
             inputs = {key: value.to(device) for key, value in inputs.items()}
-            labels = torch.stack(labels, dim=1).to(device=device, dtype=torch.float32)
+            labels = labels.to(device)
             logits = model(**inputs).logits
+
             test_loss += loss_fn(logits, labels).item() * labels.size(0)
             all_labels.append(labels.cpu())
             all_predictions.append((logits >= 0).cpu())
@@ -115,16 +125,28 @@ def train(train_dataset, validation_dataset, model_path, config):
         train_dataset,
         shuffle=True,
         batch_size=training_settings["per_device_train_batch_size"],
+        collate_fn=train_dataset.collate_fn
     )
 
-    validation_loader = DataLoader(
-        validation_dataset,
-        shuffle=False,
-        batch_size=training_settings["per_device_train_batch_size"],
-    )
+    if not training_settings.get('final_run'):
+        validation_loader = DataLoader(
+            validation_dataset,
+            shuffle=False,
+            batch_size=training_settings["per_device_train_batch_size"],
+            collate_fn=train_dataset.collate_fn
+        )
 
-    loss_fn = nn.BCEWithLogitsLoss()
+    if training_settings.get('pos_weighting'):
+        total_counts = np.ones(len(train_dataset.label)) * len(train_dataset)
+        neg_counts = total_counts - train_dataset.class_counts
+        pos_weight = neg_counts / train_dataset.class_counts
+        pos_weight = torch.from_numpy(pos_weight).to(device)
+    else:
+        pos_weight = None
 
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+    # loss_fn = AsymmetricLoss()
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=training_settings["learning_rate"],
@@ -139,15 +161,16 @@ def train(train_dataset, validation_dataset, model_path, config):
 
         for inputs, labels in tqdm(train_loader, desc=f'Epoch: {epoch}'):
             inputs = {key: value.to(device) for key, value in inputs.items()}
-            labels = torch.stack(labels, dim=1).to(device=device, dtype=torch.float32)
+            labels = labels.to(device)
 
             optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
                 logits = model(**inputs).logits
                 loss = loss_fn(logits, labels)
-                loss.backward()
-                optimizer.step()
+
+            loss.backward()
+            optimizer.step()
 
             total_loss += loss.item() * labels.size(0)
 
@@ -157,13 +180,15 @@ def train(train_dataset, validation_dataset, model_path, config):
             training_settings["report_to"],
         )
 
-        val_metrics = validation(model, validation_loader, device, loss_fn)
+        if training_settings.get('final_run') is False:
+            val_metrics = validation(model, validation_loader, device, loss_fn)
 
-        early_stopping(val_metrics['validation_loss'], model)
-        if early_stopping.early_stop:
-            break
+            early_stopping(val_metrics['validation_loss'], model)
+            if early_stopping.early_stop:
+                break
 
-    early_stopping.load_best_model(model)
+    if training_settings.get('final_run') is False:
+        early_stopping.load_best_model(model)
 
     model.save_pretrained(model_path)
 
@@ -183,8 +208,18 @@ def run_training(config_path, train_path, validation_path, model_dir):
 
     tokenizer = AutoTokenizer.from_pretrained(config["training_settings"]["model"])
 
-    train_dataset = HRCSDataset(train_path, tokenizer)
-    validation_dataset = HRCSDataset(validation_path, tokenizer)
+    max_length = config["training_settings"]["max_length"]
+
+    if config["training_settings"].get('final_run') is True:
+        train_dataset = HRCSDataset(
+            [train_path, validation_path],
+            tokenizer,
+            max_length
+        )
+        validation_dataset = None
+    else:
+        train_dataset = HRCSDataset(train_path, tokenizer, max_length)
+        validation_dataset = HRCSDataset(validation_path, tokenizer, max_length)
 
     wandb.init(
         project=config["wandb_settings"]["project_name"],
