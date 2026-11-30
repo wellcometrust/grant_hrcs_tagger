@@ -60,7 +60,7 @@ tune_thresholds:
 .PHONY: evaluate_model
 evaluate_model:
 	uv run src/training/evaluation.py \
-	"data/model/allenai/scibert_scivocab_cased_20261125194024" \
+	"data/model//allenai/scibert_scivocab_cased_20261124225518" \
 	"data/preprocessed/hc/test.parquet" \
 	"/home/ubuntu/dev/grant_hrcs_tagger/config/train_config.yaml" \
 	"y7abx5ms"

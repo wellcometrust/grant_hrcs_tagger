@@ -61,7 +61,8 @@ def model_evaluation(model_path, test_path, config_path, wandb_run_id):
         for inputs, labels in tqdm(test_loader, desc="Eval:"):
             inputs = {key: value.to(device) for key, value in inputs.items()}
             labels = labels.to(device)
-            logits = model(**inputs).logits
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                logits = model(**inputs).logits
             test_loss += loss_fn(logits, labels).item() * labels.size(0)
             all_labels.append(labels.cpu())
             all_predictions.append((torch.sigmoid(logits) >= thresholds).cpu())

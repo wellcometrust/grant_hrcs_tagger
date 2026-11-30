@@ -5,6 +5,9 @@ preprocess_settings:
 training_settings:
   model: 'allenai/scibert_scivocab_cased' # choose from 'answerdotai/ModernBERT-base', 'distilbert-base-uncased' or any other model that works with AutoModelForSequenceClassification
   learning_rate: 0.00001
+  hidden_dropout_prob: 0.2
+  attention_probs_dropout_prob: 0.1
+  classifier_dropout_prob: 0.2
   num_train_epochs: 20
   per_device_train_batch_size: 64
   per_device_eval_batch_size: 64
@@ -17,7 +20,7 @@ training_settings:
   save_total_limit: 1
   pos_weighting: False # if True a custom loss function will be used which aims to deal with label imbalance
   output_weighting: True # if True custom thresholds will be set for the logits if False threshold = 0.5 for all
-  output_thresholds: [0.2, 0.5, 0.8, 0.95] # custom thresholds for top 4 predictions when output_weighting is True
+  # output_thresholds: [0.2, 0.5, 0.8, 0.95] # custom thresholds for top 4 predictions when output_weighting is True
   final_run: False # if True, the training and validation datasets will be combined
 
 wandb_settings:

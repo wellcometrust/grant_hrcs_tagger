@@ -118,7 +118,15 @@ def train(train_dataset, validation_dataset, model_path, config):
     )
 
     training_settings = config["training_settings"]
-    model = get_model(training_settings["model"], len(train_dataset.label))
+
+    model = get_model(
+        training_settings["model"],
+        len(train_dataset.label),
+        training_settings["hidden_dropout"],
+        training_settings["attention_probs_dropout"],
+        training_settings["classifier_dropout"]
+    )
+
     model.to(device)
 
     train_loader = DataLoader(
