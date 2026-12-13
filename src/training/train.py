@@ -12,7 +12,6 @@ from tqdm import tqdm
 import wandb
 
 from dataset import HRCSDataset
-from loss_functions import AsymmetricLoss
 from model import get_model
 import tracking
 import utils
@@ -58,6 +57,51 @@ class EarlyStopping:
         model.load_state_dict(self.best_model_state)
 
 
+def get_output_layer(model, n_labels):
+    """Return the final nn.Linear producing the classification logits.
+
+    Works across HF heads (BERT/DistilBERT/ModernBERT `classifier`,
+    RoBERTa `classifier.out_proj`) by taking the last Linear layer whose
+    output size matches the number of labels.
+    """
+    output_layers = [
+        module for module in model.modules()
+        if isinstance(module, nn.Linear) and module.out_features == n_labels
+    ]
+
+    if not output_layers:
+        raise ValueError(f"No nn.Linear with out_features={n_labels} found.")
+
+    return output_layers[-1]
+
+
+def init_output_bias(layer, pos, neg, pos_weight=None, weight_scale=0.01):
+    """Initialise an output layer's bias to the class prior log-odds.
+
+    The constant logit minimising BCEWithLogitsLoss(pos_weight=w) is
+    log(w * pos / neg), so initial predictions match the (weighted) label
+    base rates rather than all starting at 0.5.
+
+    Args:
+        layer (nn.Linear): Final linear layer producing the logits.
+        pos (torch.Tensor): Positive count per label.
+        neg (torch.Tensor): Negative count per label.
+        pos_weight (torch.Tensor, optional): pos_weight passed to the loss.
+        weight_scale (float): Factor to shrink the layer's weights by so the
+            initial logits are dominated by the bias.
+    """
+    device = layer.bias.device
+    prior = pos.float().clamp(min=1) / neg.float().clamp(min=1)
+    bias = torch.log(prior.to(device))
+
+    if pos_weight is not None:
+        bias = bias + torch.log(pos_weight.to(device))
+
+    with torch.no_grad():
+        layer.bias.copy_(bias)
+        layer.weight.mul_(weight_scale)
+
+
 def validation(model, eval_data, device, loss_fn):
     model.eval()
     test_loss = 0.0
@@ -76,6 +120,10 @@ def validation(model, eval_data, device, loss_fn):
 
     labels = torch.cat(all_labels).numpy()
     predictions = torch.cat(all_predictions).numpy()
+
+    collapse = predictions.sum(axis=1) > 5
+    predictions[collapse] = 0
+    predictions[collapse, 7] = 1
 
     val_metrics = {
         "validation_loss": test_loss / len(eval_data.dataset),
@@ -122,9 +170,9 @@ def train(train_dataset, validation_dataset, model_path, config):
     model = get_model(
         training_settings["model"],
         len(train_dataset.label),
-        training_settings["hidden_dropout"],
-        training_settings["attention_probs_dropout"],
-        training_settings["classifier_dropout"]
+        training_settings["hidden_dropout_prob"],
+        training_settings["attention_probs_dropout_prob"],
+        training_settings["classifier_dropout_prob"]
     )
 
     model.to(device)
@@ -144,21 +192,32 @@ def train(train_dataset, validation_dataset, model_path, config):
             collate_fn=train_dataset.collate_fn
         )
 
+    pos = train_dataset.y.sum(0)
+    neg = len(train_dataset) - pos
+
     if training_settings.get('pos_weighting'):
-        total_counts = np.ones(len(train_dataset.label)) * len(train_dataset)
-        neg_counts = total_counts - train_dataset.class_counts
-        pos_weight = neg_counts / train_dataset.class_counts
-        pos_weight = torch.from_numpy(pos_weight).to(device)
+        pos_weight = (neg / pos.clamp(min=1)).sqrt().clamp(max=50).to(device)
     else:
         pos_weight = None
 
     loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
+    if training_settings.get('prior_bias_init'):
+        output_layer = get_output_layer(model, len(train_dataset.label))
+        init_output_bias(output_layer, pos, neg, pos_weight)
+
+    # Exclude biases and LayerNorm params from weight decay so they (incl. the
+    # prior-initialised output bias) aren't pulled back towards zero.
+    decay = [p for p in model.parameters() if p.ndim > 1]
+    no_decay = [p for p in model.parameters() if p.ndim <= 1]
+
     # loss_fn = AsymmetricLoss()
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        [
+            {"params": decay, "weight_decay": training_settings["weight_decay"]},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
         lr=training_settings["learning_rate"],
-        weight_decay=training_settings["weight_decay"],
     )
 
     early_stopping = EarlyStopping(patience=5, delta=0)

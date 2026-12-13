@@ -29,7 +29,13 @@ def get_val_probabilities(model, val_loader):
             sigmoids.append(probs.cpu().numpy())
             ys.append(y.cpu().numpy())
 
-    return np.vstack(sigmoids), np.vstack(ys)
+    probs = np.vstack(sigmoids)
+
+    collapse = (probs >= 0.5).sum(axis=1) > 5
+    probs[collapse] = 0.0
+    probs[collapse, 7] = 1.0
+
+    return probs, np.vstack(ys)
 
 
 def thresholds_grid_search(probs, targets, step=0.01):

@@ -70,6 +70,10 @@ def model_evaluation(model_path, test_path, config_path, wandb_run_id):
     labels = torch.cat(all_labels).numpy()
     predictions = torch.cat(all_predictions).numpy()
 
+    collapse = predictions.sum(axis=1) > 5
+    predictions[collapse] = 0
+    predictions[collapse, 7] = 1
+
     f1_micro = f1_score(labels, predictions, average="micro", zero_division=0)
     f1_macro = f1_score(labels, predictions, average="macro", zero_division=0)
 

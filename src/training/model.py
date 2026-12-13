@@ -1,3 +1,6 @@
+import torch
+from torch import nn
+
 from transformers import (
     AutoModelForSequenceClassification,
     DistilBertForSequenceClassification,
@@ -77,3 +80,23 @@ def get_model(
     print(f"Model initialized using {model_class.__name__}")
 
     return model
+
+
+class ClassifierHead(nn.Module):
+    def __init__(self, n_layers, hidden_size, output_size, bottleneck=256, p=0.1):
+        super().__init__()
+        self.n_layers, self.hidden_size = n_layers, hidden_size
+        self.norm = nn.LayerNorm(hidden_size)
+        self.layer_weights = nn.Parameter(torch.zeros(n_layers))
+
+        self.mlp = nn.Sequential(
+            nn.Dropout(p), nn.Linear(hidden_size, bottleneck), nn.GELU(),
+            nn.Dropout(p), nn.Linear(bottleneck, 128), nn.GELU(),
+            nn.Dropout(p), nn.Linear(128, 64), nn.GELU(),
+            nn.Dropout(p), nn.Linear(64, output_size),
+        )
+
+    def forward(self, X):
+        X = self.norm(X.view(-1, self.n_layers, self.hidden_size))
+        w = self.layer_weights.softmax(0)
+        return self.mlp((w[None, :, None] * X).sum(1))

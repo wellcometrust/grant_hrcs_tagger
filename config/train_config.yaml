@@ -3,7 +3,7 @@ preprocess_settings:
   test_train_split: 0.25
 
 training_settings:
-  model: 'allenai/scibert_scivocab_cased' # choose from 'answerdotai/ModernBERT-base', 'distilbert-base-uncased' or any other model that works with AutoModelForSequenceClassification
+  model: 'allenai/scibert_scivocab_uncased' # choose from 'answerdotai/ModernBERT-base', 'distilbert-base-uncased' or any other model that works with AutoModelForSequenceClassification
   learning_rate: 0.00001
   hidden_dropout_prob: 0.2
   attention_probs_dropout_prob: 0.1
@@ -11,16 +11,21 @@ training_settings:
   num_train_epochs: 20
   per_device_train_batch_size: 64
   per_device_eval_batch_size: 64
-  # max_length: 1024 # max tokens per text; ~98.5% of texts fit, longer ones are truncated
   max_length: 512
+  pooling: 'mean'
+  hidden_layers: False
   weight_decay: 0.01
   report_to: "wandb" # set to "wandb" to enable logging to Weights & Biases, set to "none" to disable
   logging_strategy: "epoch"
   save_strategy: "epoch"
   save_total_limit: 1
-  pos_weighting: False # if True a custom loss function will be used which aims to deal with label imbalance
+  early_stopping: True
+  early_stopping_patience: 3
+  early_stopping_metric: "eval_loss" # metric to monitor for early stopping
+  loss_function: "BCEWithLogitsLoss" # specify the loss function to use, e.g., "cross_entropy" or "focal_loss"
+  pos_weighting: True # if True a custom loss function will be used which aims to deal with label imbalance
+  prior_bias_init: True # if True the output layer bias is initialised to the (pos_weight-adjusted) label prior log-odds
   output_weighting: True # if True custom thresholds will be set for the logits if False threshold = 0.5 for all
-  # output_thresholds: [0.2, 0.5, 0.8, 0.95] # custom thresholds for top 4 predictions when output_weighting is True
   final_run: False # if True, the training and validation datasets will be combined
 
 wandb_settings:
