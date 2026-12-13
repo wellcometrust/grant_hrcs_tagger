@@ -1,14 +1,22 @@
-import numpy as np
 import torch
+from torchvision.ops import sigmoid_focal_loss
 
 
-def pos_weighting(n_labels, n_rows, n_positive, device):
-    total_counts = np.ones(n_labels) * len(n_rows)
-    neg_counts = total_counts - n_positive
-    pos_weight = neg_counts / n_positive
-    pos_weight = torch.from_numpy(pos_weight).to(device)
+class SigmoidFocalLoss(torch.nn.Module):
+    def __init__(self, alpha=0.25, gamma=2.0, reduction="mean"):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.reduction = reduction
 
-    return pos_weight
+    def forward(self, logits, labels):
+        return sigmoid_focal_loss(
+            logits,
+            labels,
+            alpha=self.alpha,
+            gamma=self.gamma,
+            reduction=self.reduction
+        )
 
 
 class AsymmetricLoss(torch.nn.Module):

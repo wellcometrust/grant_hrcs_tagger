@@ -22,7 +22,7 @@ training_settings:
   early_stopping: True
   early_stopping_patience: 3
   early_stopping_metric: "eval_loss" # metric to monitor for early stopping
-  loss_function: "BCEWithLogitsLoss" # specify the loss function to use, e.g., "cross_entropy" or "focal_loss"
+  loss_function: "sigmoid_focal_loss" # specify the loss function to use, e.g., "cross_entropy" or "focal_loss"
   pos_weighting: True # if True a custom loss function will be used which aims to deal with label imbalance
   prior_bias_init: True # if True the output layer bias is initialised to the (pos_weight-adjusted) label prior log-odds
   output_weighting: True # if True custom thresholds will be set for the logits if False threshold = 0.5 for all

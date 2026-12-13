@@ -1,7 +1,6 @@
 import os
 
 import click
-import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader
@@ -12,6 +11,7 @@ from tqdm import tqdm
 import wandb
 
 from dataset import HRCSDataset
+import loss_functions
 from model import get_model
 import tracking
 import utils
@@ -200,18 +200,22 @@ def train(train_dataset, validation_dataset, model_path, config):
     else:
         pos_weight = None
 
-    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    if training_settings.get('loss_function') == "bce_logits_loss":
+        loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    elif training_settings.get('loss_function') == "sigmoid_focal_loss":
+        loss_fn = loss_functions.SigmoidFocalLoss()
+    else:
+        raise ValueError(
+            f"Unsupported loss function: {training_settings.get('loss_function')}"
+        )
 
     if training_settings.get('prior_bias_init'):
         output_layer = get_output_layer(model, len(train_dataset.label))
         init_output_bias(output_layer, pos, neg, pos_weight)
 
-    # Exclude biases and LayerNorm params from weight decay so they (incl. the
-    # prior-initialised output bias) aren't pulled back towards zero.
     decay = [p for p in model.parameters() if p.ndim > 1]
     no_decay = [p for p in model.parameters() if p.ndim <= 1]
 
-    # loss_fn = AsymmetricLoss()
     optimizer = torch.optim.AdamW(
         [
             {"params": decay, "weight_decay": training_settings["weight_decay"]},
